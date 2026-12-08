@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Texas Instruments
+# SPDX-License-Identifier: Apache-2.0
+
+sample:
+  name: Local MCPWM Trip Zone (GPIO OST)
+tests:
+  apps.mcpwm_tripzone:
+    platform_allow:
+      - lp_am13e230/am13e23019
+    tags:
+      - pwm
+      - drivers
+    harness: console
+    harness_config:
+      type: one_line
+      regex:
+        - "mcpwm_tripzone: (PASS|FAIL)"
