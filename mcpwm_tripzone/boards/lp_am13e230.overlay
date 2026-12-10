@@ -2,16 +2,20 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 Texas Instruments
  * SPDX-License-Identifier: Apache-2.0
  *
- * MCPWM4 OST trip via TZ1. Fault routing (done in the sample with mux API):
- *   INPUTXBAR channel 0 <- GPIO 24 (PA24 trip-in)
- *   PWMXBAR TRIP1/TZ1   <- INPUTXBAR1
+ * MCPWM4 OST trip via TZ1:
+ *   PA24 (GPIO out) -> INPUTXBAR1 -> PWMXBAR TRIP1/TZ1
  *
- * Hardware (B1LOOPBK): jumper J4 pin 36 (PB2) -> J2 pin 17 (PA24).
- * Scope MCPWM4_1A/1B on J4 40 / J4 39. GPIO toggle of PB2 needs the
- * AM13 GPIO DT/driver on the board; this overlay programs MCPWM TZ alone.
+ * Scope MCPWM4_1A/1B on J4 40 / J4 39; trip drive on J2 17 (PA24).
+ * No PB2 jumper required — the app drives PA24 directly.
  */
 
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
 &pinctrl {
+	status = "okay";
+};
+
+&gpioa {
 	status = "okay";
 };
 
@@ -36,5 +40,10 @@
 / {
 	aliases {
 		pwm-0 = &mcpwm4;
+	};
+
+	zephyr,user {
+		/* ACTIVE_HIGH: set 1 = pad high (trip inactive), 0 = assert */
+		trip-gpios = <&gpioa 24 GPIO_ACTIVE_HIGH>;
 	};
 };

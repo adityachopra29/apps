@@ -2,12 +2,13 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 Texas Instruments
  * SPDX-License-Identifier: Apache-2.0
  *
- * Configure MCPWM4 trip-zone (OST on TZ1, force A/B low) and route
- * INPUTXBAR1 -> PWMXBAR TRIP1. Parks TZSEL while programming XBAR
- * (TRM), then restores OST1.
+ * Bring-up: run MCPWM4 PWM for 5 s with TZ armed but inactive, then drive
+ * PA24 low (INPUTXBAR1 -> PWMXBAR TRIP1 -> OST TZ1) and check TZCBCOSTFLAG
+ * before/after. Scope A/B on J4.40 / J4.39; trip on J2.17 (PA24).
  */
 
 #include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/mux.h>
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/drivers/pwm/pwm_ti_am13e2_mcpwm.h>
@@ -17,15 +18,24 @@
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
-#define PWM_NODE DT_ALIAS(pwm_0)
+#define PWM_NODE      DT_ALIAS(pwm_0)
+#define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
 #if !DT_NODE_EXISTS(PWM_NODE)
 #error "overlay must provide alias pwm-0"
 #endif
 
+#if !DT_NODE_EXISTS(ZEPHYR_USER_NODE) || !DT_NODE_HAS_PROP(ZEPHYR_USER_NODE, trip_gpios)
+#error "overlay must provide zephyr,user trip-gpios (PA24)"
+#endif
+
+#define TRIP_HOLD_MS       5000
+#define TRIP_PROPAGATE_MS  10
+
 static const struct device *const pwm = DEVICE_DT_GET(PWM_NODE);
 static const struct device *const xbar_in = DEVICE_DT_GET(DT_NODELABEL(xbar1));
 static const struct device *const xbar_pwm_dev = DEVICE_DT_GET(DT_NODELABEL(xbar_pwm));
+static const struct gpio_dt_spec trip_gpio = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, trip_gpios);
 
 /* INPUTXBAR channel 0 (INPUT1) <- GPIO 24 (PA24), raw */
 static const uint32_t in_cells[] = {0};
@@ -43,14 +53,22 @@ static const struct mux_control pwm_ctrl = {
 
 int main(void)
 {
-	uint32_t flags;
+	uint32_t flags_before;
+	uint32_t flags_after;
 	uint32_t state;
 	int ret;
 	int errors = 0;
 
 	if (!device_is_ready(pwm) || !device_is_ready(xbar_in) ||
-	    !device_is_ready(xbar_pwm_dev)) {
+	    !device_is_ready(xbar_pwm_dev) || !gpio_is_ready_dt(&trip_gpio)) {
 		printk("mcpwm_tripzone: FAIL device not ready\n");
+		return 0;
+	}
+
+	/* Drive PA24 high first so OST does not latch before PWM is visible. */
+	ret = gpio_pin_configure_dt(&trip_gpio, GPIO_OUTPUT_ACTIVE);
+	if (ret < 0) {
+		printk("mcpwm_tripzone: FAIL trip GPIO config (%d)\n", ret);
 		return 0;
 	}
 
@@ -79,7 +97,6 @@ int main(void)
 		errors++;
 	}
 
-	/* Clear any sticky flags from the XBAR connect, then enable OST TZ1. */
 	(void)ti_mcpwm_tz_ost_clear(pwm);
 	(void)ti_mcpwm_tz_flag_clear(pwm, TI_MCPWM_TZ_FLAG_ALL);
 
@@ -100,21 +117,45 @@ int main(void)
 		errors++;
 	}
 
-	flags = ti_mcpwm_tz_flag_get(pwm);
-	/*
-	 * If PA24 is already low (or floating into a low), OST may latch.
-	 * That still proves TZ+XBAR; clear and continue.
-	 */
-	if (flags != 0U) {
-		printk("mcpwm_tripzone: note TZ flags 0x%x after enable (clearing)\n", flags);
-		(void)ti_mcpwm_tz_ost_clear(pwm);
-		(void)ti_mcpwm_tz_flag_clear(pwm, TI_MCPWM_TZ_FLAG_ALL);
+	flags_before = ti_mcpwm_tz_flag_get(pwm);
+	if (flags_before != 0U) {
+		printk("mcpwm_tripzone: FAIL unexpected TZ flags 0x%x before trip\n",
+		       flags_before);
+		errors++;
+	} else {
+		printk("mcpwm_tripzone: PWM running, flags_before=0x0; trip in %d ms\n",
+		       TRIP_HOLD_MS);
+	}
+
+	k_msleep(TRIP_HOLD_MS);
+
+	flags_before = ti_mcpwm_tz_flag_get(pwm);
+	ret = gpio_pin_set_dt(&trip_gpio, 0);
+	if (ret < 0) {
+		printk("mcpwm_tripzone: FAIL assert trip GPIO (%d)\n", ret);
+		errors++;
+	}
+
+	k_msleep(TRIP_PROPAGATE_MS);
+
+	flags_after = ti_mcpwm_tz_flag_get(pwm);
+	printk("mcpwm_tripzone: flags_before=0x%x flags_after=0x%x\n", flags_before,
+	       flags_after);
+
+	if (flags_before != 0U) {
+		printk("mcpwm_tripzone: FAIL flags not clear before assert (0x%x)\n",
+		       flags_before);
+		errors++;
+	}
+	if ((flags_after & TI_MCPWM_TZ_FLAG_OST(0)) == 0U) {
+		printk("mcpwm_tripzone: FAIL OST TZ1 flag not set after trip (0x%x)\n",
+		       flags_after);
+		errors++;
 	}
 
 	if (errors == 0) {
 		printk("mcpwm_tripzone: PASS\n");
-		printk("mcpwm_tripzone: TZ OST TZ1 force-low + INPUTXBAR1->TRIP1 ready\n");
-		printk("mcpwm_tripzone: assert PA24 (PB2 jumper on B1LOOPBK) to latch trip\n");
+		printk("mcpwm_tripzone: OST TZ1 latched; A/B should be force-low on scope\n");
 	} else {
 		printk("mcpwm_tripzone: FAIL (%d errors)\n", errors);
 	}
